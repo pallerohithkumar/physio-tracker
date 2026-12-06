@@ -1,8 +1,14 @@
 // Physio Session Tracker — Google Apps Script backend.
 // See SETUP.md for how to install and deploy.
 
-const ADMIN_ACTIONS = ["load", "addClient", "saveSession", "deleteSession", "addActivity"];
-const CLIENT_ACTIONS = ["clientLoad", "approve", "query", "approveAll"];
+const ADMIN_ACTIONS = ["load", "addClient", "updateClient", "saveSession", "deleteSession", "addActivity"];
+const CLIENT_ACTIONS = ["clientLoad", "approve", "approveAll"];
+
+function packageSize(v) {
+  if (v === "" || v === null || v === undefined) return null;
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 0 ? n : NaN;
+}
 
 function randomCode(len) {
   const chars = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -26,7 +32,18 @@ function handle(req, store, secret) {
       case "addClient": {
         const name = String(req.name || "").trim();
         if (!name) return { error: "name required" };
-        const client = { id: randomCode(8), name, rate: Number(req.rate) || 0, code: randomCode(16) };
+        const sessions = packageSize(req.sessions);
+        if (Number.isNaN(sessions)) return { error: "invalid number of sessions" };
+        const client = { id: randomCode(8), name, rate: Number(req.rate) || 0, code: randomCode(16), sessions };
+        store.putClient(client);
+        return { client };
+      }
+      case "updateClient": {
+        const existing = store.getClients().find((c) => c.id === req.id);
+        if (!existing) return { error: "not found" };
+        const sessions = packageSize(req.sessions);
+        if (Number.isNaN(sessions)) return { error: "invalid number of sessions" };
+        const client = { ...existing, sessions };
         store.putClient(client);
         return { client };
       }
@@ -68,20 +85,20 @@ function handle(req, store, secret) {
     const client = req.c ? store.getClients().find((c) => c.code === req.c) : null;
     if (!client) return { error: "unauthorized" };
     const own = () => store.getSessions().filter((s) => s.clientId === client.id);
-    const result = () => ({ client: { name: client.name }, sessions: own().map(forClient) });
+    const total = packageSize(client.sessions);
+    const result = () => ({ client: { name: client.name, total: Number.isNaN(total) ? null : total }, sessions: own().map(forClient) });
 
     if (action === "clientLoad") return result();
     if (action === "approveAll") {
       if (!/^\d{4}-\d{2}$/.test(String(req.month || ""))) return { error: "month required" };
       own()
-        .filter((s) => s.status === "Pending" && s.date.startsWith(String(req.month || "")))
+        .filter((s) => s.status !== "Approved" && s.date.startsWith(String(req.month || "")))
         .forEach((s) => store.putSession({ ...s, status: "Approved", query: "" }));
       return result();
     }
     const s = own().find((x) => x.id === req.id);
     if (!s) return { error: "not found" };
     if (action === "approve") store.putSession({ ...s, status: "Approved", query: "" });
-    if (action === "query") store.putSession({ ...s, status: "Queried", query: String(req.text || "").slice(0, 500) });
     return result();
   }
 
@@ -91,7 +108,7 @@ function handle(req, store, secret) {
 // ---------- Google Sheets wiring (only runs inside Apps Script) ----------
 
 const TABS = {
-  Clients: ["id", "name", "rate", "code"],
+  Clients: ["id", "name", "rate", "code", "sessions"],
   Sessions: ["id", "clientId", "date", "time", "duration", "activities", "notes", "status", "query"],
   Activities: ["name"],
 };
@@ -112,7 +129,8 @@ function setup() {
   }
   const props = PropertiesService.getScriptProperties();
   if (!props.getProperty("ADMIN_SECRET")) props.setProperty("ADMIN_SECRET", randomCode(20));
-  Logger.log("Your admin secret: " + props.getProperty("ADMIN_SECRET"));
+  console.log("Your admin secret: " + props.getProperty("ADMIN_SECRET"));
+  ss.toast("Setup done. Find your admin secret in Project Settings › Script properties.", "Physio Tracker", 10);
 }
 
 function sheetStore() {
@@ -127,7 +145,7 @@ function sheetStore() {
     const sh = ss.getSheetByName(name);
     const row = TABS[name].map((k) => {
       const v = obj[k];
-      return Array.isArray(v) ? JSON.stringify(v) : v === undefined ? "" : String(v);
+      return Array.isArray(v) ? JSON.stringify(v) : v == null ? "" : String(v);
     });
     const ids = sh.getRange(1, 1, sh.getLastRow(), 1).getValues().map((r) => String(r[0]));
     const i = ids.indexOf(String(obj[TABS[name][0]]));
@@ -135,7 +153,7 @@ function sheetStore() {
     else sh.appendRow(row);
   };
   return {
-    getClients: () => rows("Clients").map((c) => ({ ...c, id: String(c.id), code: String(c.code), rate: Number(c.rate) })),
+    getClients: () => rows("Clients").map((c) => ({ ...c, id: String(c.id), code: String(c.code), rate: Number(c.rate), sessions: packageSize(c.sessions) })),
     getSessions: () => rows("Sessions").map((s) => ({
       ...s,
       id: String(s.id), clientId: String(s.clientId), date: String(s.date), time: String(s.time),
